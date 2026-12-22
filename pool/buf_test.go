@@ -15,53 +15,125 @@
 package pool
 
 import (
-	"bytes"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestPutBuf(t *testing.T) {
-	buf := make([]byte, 512)
-	PutBuf(buf)
+func TestGetBuf(t *testing.T) {
+	for _, size := range []int{-1, 0} {
+		buf := GetBuf(size)
+		require.NotNil(t, buf)
+		require.Empty(t, buf)
+		require.Zero(t, cap(buf))
+		PutBuf(buf)
+	}
 
-	buf = make([]byte, 1025)
-	PutBuf(buf)
-
-	buf = make([]byte, 2*1025)
-	PutBuf(buf)
-
-	buf = make([]byte, 5*1025)
-	PutBuf(buf)
+	lower := 1
+	for tier := 1 << 10; tier <= 64<<10; tier *= 2 {
+		for _, size := range []int{lower, tier - 1, tier} {
+			buf := GetBuf(size)
+			require.Len(t, buf, size)
+			require.Equal(t, tier, cap(buf))
+			PutBuf(buf[:1])
+		}
+		checkShortenedReuse(t, tier, func() []byte { return GetBuf(tier) }, PutBuf)
+		lower = tier + 1
+	}
 }
 
-func TestGetBuf(t *testing.T) {
-	require := require.New(t)
+func TestPutBuf(t *testing.T) {
+	PutBuf(nil)
+	for _, size := range []int{64<<10 + 1, 128 << 10} {
+		buf := GetBuf(size)
+		require.Len(t, buf, size)
+		require.Equal(t, size, cap(buf))
+		first := &buf[0]
+		PutBuf(buf)
+		require.NotSame(t, first, &GetBuf(size)[0])
+	}
+	for tier := 1 << 10; tier <= 64<<10; tier *= 2 {
+		PutBuf(make([]byte, 0, tier-1))
+		PutBuf(make([]byte, 1, tier+1))
+		buf := GetBuf(tier)
+		require.Len(t, buf, tier)
+		require.Equal(t, tier, cap(buf))
+		PutBuf(buf)
+	}
+}
 
-	buf := GetBuf(200)
-	require.Len(buf, 200)
+func checkShortenedReuse(t *testing.T, size int, get func() []byte, put func([]byte)) {
+	t.Helper()
+	buf := get()
+	// sync.Pool may drop individual entries, especially under the race detector.
+	for range 64 {
+		first := &buf[0]
+		put(buf[:0])
+		buf = get()
+		require.Len(t, buf, size)
+		require.Equal(t, size, cap(buf))
+		if &buf[0] == first {
+			put(buf)
+			return
+		}
+	}
+	t.Fatalf("no reuse of shortened %d-byte buffers", size)
+}
 
-	buf = GetBuf(1025)
-	require.Len(buf, 1025)
-
-	buf = GetBuf(2 * 1024)
-	require.Len(buf, 2*1024)
-
-	buf = GetBuf(5 * 2000)
-	require.Len(buf, 5*2000)
+func TestConcurrentGetPutBuf(t *testing.T) {
+	var wg sync.WaitGroup
+	for worker := range 16 {
+		wg.Go(func() {
+			for i := range 256 {
+				tier := 1024 << ((worker + i) % 7)
+				size := tier - i
+				buf := GetBuf(size)
+				if len(buf) != size || cap(buf) != tier {
+					t.Errorf("GetBuf(%d): len=%d cap=%d, want cap=%d", size, len(buf), cap(buf), tier)
+					return
+				}
+				buf[0] = byte(worker)
+				PutBuf(buf[:i])
+				PutBuf(make([]byte, 1025+i))
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestBuffer(t *testing.T) {
-	require := require.New(t)
+	for _, size := range []int{100, 1 << 10, 2 << 10, 4 << 10, 8 << 10, 16 << 10, 32 << 10, 64 << 10} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			p := NewBuffer(size)
+			p.Put(nil)
+			p.Put(make([]byte, size-1))
+			p.Put(make([]byte, 1, size+1))
+			buf := p.Get()
+			require.Len(t, buf, size)
+			require.Equal(t, size, cap(buf))
+			p.Put(buf)
+			checkShortenedReuse(t, size, p.Get, p.Put)
+		})
+	}
+}
 
-	bufPool := NewBuffer(100)
+func BenchmarkGetPutBuf(b *testing.B) {
+	for size := 1 << 10; size <= 64<<10; size *= 2 {
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				PutBuf(GetBuf(size))
+			}
+		})
+	}
+}
 
-	buf := bufPool.Get()
-	require.Len(buf, 100)
-	copy(buf, []byte("hello"))
-
-	bufPool.Put(buf)
-	buf = bufPool.Get()
-	require.Len(buf, 100)
-	require.True(bytes.Contains(buf, []byte("hello")))
+func BenchmarkBuffer32K(b *testing.B) {
+	p := NewBuffer(32 << 10)
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Put(p.Get())
+	}
 }

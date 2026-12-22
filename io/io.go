@@ -15,6 +15,7 @@
 package io
 
 import (
+	"errors"
 	"io"
 	"sync"
 
@@ -31,9 +32,9 @@ func Join(c1 io.ReadWriteCloser, c2 io.ReadWriteCloser) (inCount int64, outCount
 		defer to.Close()
 		defer from.Close()
 
-		buf := pool.GetBuf(16 * 1024)
+		buf := pool.GetBuf(32 * 1024)
 		defer pool.PutBuf(buf)
-		*count, recordErrs[number] = io.CopyBuffer(to, from, buf)
+		*count, recordErrs[number] = copyWithBuf(to, from, buf)
 	}
 
 	wait.Add(2)
@@ -47,6 +48,38 @@ func Join(c1 io.ReadWriteCloser, c2 io.ReadWriteCloser) (inCount int64, outCount
 		}
 	}
 	return
+}
+
+var errInvalidWrite = errors.New("invalid write result")
+
+// Use the supplied buffer even when a TCP connection implements WriteTo or ReadFrom.
+func copyWithBuf(dst io.Writer, src io.Reader, buf []byte) (int64, error) {
+	var written int64
+	for {
+		nr, readErr := src.Read(buf)
+		if nr > 0 {
+			nw, writeErr := dst.Write(buf[:nr])
+			if nw < 0 || nw > nr {
+				nw = 0
+				if writeErr == nil {
+					writeErr = errInvalidWrite
+				}
+			}
+			written += int64(nw)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				readErr = nil
+			}
+			return written, readErr
+		}
+	}
 }
 
 func WithEncryption(rwc io.ReadWriteCloser, key []byte) (io.ReadWriteCloser, error) {
