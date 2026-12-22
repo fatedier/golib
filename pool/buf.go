@@ -15,76 +15,103 @@
 package pool
 
 import (
+	"math/bits"
 	"sync"
 )
 
-var (
-	bufPool16k sync.Pool
-	bufPool5k  sync.Pool
-	bufPool2k  sync.Pool
-	bufPool1k  sync.Pool
-	bufPool    sync.Pool
-)
+var bufPools = [...]Buffer{
+	{size: 1 << 10},
+	{size: 2 << 10},
+	{size: 4 << 10},
+	{size: 8 << 10},
+	{size: 16 << 10},
+	{size: 32 << 10},
+	{size: 64 << 10},
+}
+
+func poolForSize(size int) *Buffer {
+	if size <= 0 || size > 64<<10 {
+		return nil
+	}
+	// Index 0 covers 1-1024 bytes, index 1 covers 1025-2048, and so on.
+	return &bufPools[bits.Len(uint(size-1)>>10)]
+}
 
 func GetBuf(size int) []byte {
-	var x any
-	switch {
-	case size >= 16*1024:
-		x = bufPool16k.Get()
-	case size >= 5*1024:
-		x = bufPool5k.Get()
-	case size >= 2*1024:
-		x = bufPool2k.Get()
-	case size >= 1*1024:
-		x = bufPool1k.Get()
-	default:
-		x = bufPool.Get()
+	if p := poolForSize(size); p != nil {
+		return p.Get()[:size]
 	}
-
-	if x == nil {
-		return make([]byte, size)
-	}
-	buf := x.([]byte)
-	if cap(buf) < size {
-		return make([]byte, size)
-	}
-	return buf[:size]
+	return make([]byte, max(size, 0))
 }
 
 func PutBuf(buf []byte) {
-	size := cap(buf)
-	switch {
-	case size >= 16*1024:
-		bufPool16k.Put(buf)
-	case size >= 5*1024:
-		bufPool5k.Put(buf)
-	case size >= 2*1024:
-		bufPool2k.Put(buf)
-	case size >= 1*1024:
-		bufPool1k.Put(buf)
-	default:
-		bufPool.Put(buf)
+	if p := poolForSize(cap(buf)); p != nil {
+		p.Put(buf)
 	}
 }
 
 type Buffer struct {
+	size int
 	pool sync.Pool
 }
 
 func NewBuffer(size int) *Buffer {
-	return &Buffer{
-		pool: sync.Pool{
-			New: func() any {
-				return make([]byte, size)
-			},
-		},
+	return &Buffer{size: size}
+}
+
+// Storing an array pointer in sync.Pool avoids boxing a slice on every Put.
+func getArray[T any](p *sync.Pool) *T {
+	if v := p.Get(); v != nil {
+		return v.(*T)
 	}
+	return new(T)
 }
 
 func (p *Buffer) Get() []byte {
-	return p.pool.Get().([]byte)
+	switch p.size {
+	case 1 << 10:
+		return getArray[[1 << 10]byte](&p.pool)[:]
+	case 2 << 10:
+		return getArray[[2 << 10]byte](&p.pool)[:]
+	case 4 << 10:
+		return getArray[[4 << 10]byte](&p.pool)[:]
+	case 8 << 10:
+		return getArray[[8 << 10]byte](&p.pool)[:]
+	case 16 << 10:
+		return getArray[[16 << 10]byte](&p.pool)[:]
+	case 32 << 10:
+		return getArray[[32 << 10]byte](&p.pool)[:]
+	case 64 << 10:
+		return getArray[[64 << 10]byte](&p.pool)[:]
+	default:
+		if v := p.pool.Get(); v != nil {
+			return v.([]byte)
+		}
+		return make([]byte, p.size)
+	}
 }
 
 func (p *Buffer) Put(buf []byte) {
-	p.pool.Put(buf)
+	if cap(buf) != p.size {
+		return
+	}
+	buf = buf[:p.size]
+	switch p.size {
+	case 1 << 10:
+		p.pool.Put((*[1 << 10]byte)(buf))
+	case 2 << 10:
+		p.pool.Put((*[2 << 10]byte)(buf))
+	case 4 << 10:
+		p.pool.Put((*[4 << 10]byte)(buf))
+	case 8 << 10:
+		p.pool.Put((*[8 << 10]byte)(buf))
+	case 16 << 10:
+		p.pool.Put((*[16 << 10]byte)(buf))
+	case 32 << 10:
+		p.pool.Put((*[32 << 10]byte)(buf))
+	case 64 << 10:
+		p.pool.Put((*[64 << 10]byte)(buf))
+	default:
+		p.pool.Put(buf)
+	}
 }
