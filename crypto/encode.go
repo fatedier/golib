@@ -19,47 +19,69 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha1"
+	"fmt"
 	"io"
 
 	"golang.org/x/crypto/pbkdf2"
+
+	"github.com/fatedier/golib/pool"
 )
+
+const maxWriteChunkSize = 32 * 1024
 
 var DefaultSalt = "crypto"
 
+// NewBlock derives the AES block used by the CFB stream constructors.
+// The returned block can be shared by concurrent readers and writers.
+func NewBlock(key []byte) (cipher.Block, error) {
+	derived := pbkdf2.Key(key, []byte(DefaultSalt), 64, aes.BlockSize, sha1.New)
+	return aes.NewCipher(derived)
+}
+
+func validateBlock(block cipher.Block) error {
+	if block == nil {
+		return fmt.Errorf("nil cipher block")
+	}
+	if size := block.BlockSize(); size != aes.BlockSize {
+		return fmt.Errorf("invalid cipher block size %d, want %d", size, aes.BlockSize)
+	}
+	return nil
+}
+
 // NewWriter returns a new Writer that encrypts bytes to w.
 func NewWriter(w io.Writer, key []byte) (*Writer, error) {
-	key = pbkdf2.Key(key, []byte(DefaultSalt), 64, aes.BlockSize, sha1.New)
-
-	// random iv
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
+	block, err := NewBlock(key)
+	if err != nil {
 		return nil, err
 	}
+	return NewWriterWithBlock(w, block)
+}
 
-	block, err := aes.NewCipher(key)
-	if err != nil {
+// NewWriterWithBlock encrypts bytes to w using a block from NewBlock and a fresh IV.
+func NewWriterWithBlock(w io.Writer, block cipher.Block) (*Writer, error) {
+	if err := validateBlock(block); err != nil {
+		return nil, err
+	}
+	var iv [aes.BlockSize]byte
+	if _, err := io.ReadFull(rand.Reader, iv[:]); err != nil {
 		return nil, err
 	}
 
 	return &Writer{
-		w: w,
-		enc: &cipher.StreamWriter{
-			S: cipher.NewCFBEncrypter(block, iv),
-			W: w,
-		},
-		key: key,
+		w:   w,
+		enc: cipher.NewCFBEncrypter(block, iv[:]),
 		iv:  iv,
 	}, nil
 }
 
-// Writer is an io.Writer that can write encrypted bytes.
-// Now it only support aes-128-cfb.
+// Writer encrypts bytes with AES-CFB. It is not safe for concurrent use.
+// Once Write returns an error, the writer remembers it and returns the same
+// error on subsequent calls.
 type Writer struct {
 	w      io.Writer
-	enc    *cipher.StreamWriter
-	key    []byte
-	iv     []byte
-	ivSend bool
+	enc    cipher.Stream
+	iv     [aes.BlockSize]byte
+	ivSent bool
 	err    error
 }
 
@@ -69,39 +91,52 @@ func (w *Writer) Write(p []byte) (nRet int, errRet error) {
 		return 0, w.err
 	}
 
-	// When write is first called, iv will be written to w.w
-	if !w.ivSend {
-		w.ivSend = true
-		_, errRet = w.w.Write(w.iv)
-		if errRet != nil {
-			w.err = errRet
-			return
-		}
+	if len(p) == 0 {
+		return 0, nil
 	}
 
-	nRet, errRet = w.enc.Write(p)
-	if errRet != nil {
-		w.err = errRet
+	for len(p) > 0 {
+		chunk := p[:min(len(p), maxWriteChunkSize)]
+		prefix := 0
+		if !w.ivSent {
+			prefix = aes.BlockSize
+		}
+		need := prefix + len(chunk)
+		buf := pool.GetBuf(need)
+		if prefix > 0 {
+			copy(buf[:aes.BlockSize], w.iv[:])
+			w.ivSent = true
+		}
+		w.enc.XORKeyStream(buf[prefix:need], chunk)
+		nw, err := writeFullCount(w.w, buf[:need])
+		pool.PutBuf(buf)
+
+		// Count only plaintext, even if the write stopped partway through the IV.
+		nRet += min(max(0, nw-prefix), len(chunk))
+		if err != nil {
+			w.err = err
+			return nRet, err
+		}
+		p = p[len(chunk):]
 	}
-	return
+	return nRet, nil
 }
 
+// Encode returns the IV followed by the AES-CFB ciphertext of s.
 func Encode(s, key []byte) ([]byte, error) {
-	key = pbkdf2.Key(key, []byte(DefaultSalt), 64, aes.BlockSize, sha1.New)
-
-	block, err := aes.NewCipher(key)
+	block, err := NewBlock(key)
 	if err != nil {
 		return nil, err
 	}
 
-	ciphertext := make([]byte, aes.BlockSize+len(s))
-	// random iv
-	iv := ciphertext[:aes.BlockSize]
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
+	var iv [aes.BlockSize]byte
+	if _, err := io.ReadFull(rand.Reader, iv[:]); err != nil {
 		return nil, err
 	}
 
-	stream := cipher.NewCFBEncrypter(block, iv)
+	ciphertext := make([]byte, aes.BlockSize+len(s))
+	copy(ciphertext[:aes.BlockSize], iv[:])
+	stream := cipher.NewCFBEncrypter(block, iv[:])
 	stream.XORKeyStream(ciphertext[aes.BlockSize:], s)
 	return ciphertext, nil
 }

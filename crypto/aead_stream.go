@@ -373,21 +373,28 @@ func buildAEADStreamFrameAAD(dst []byte, streamNonce []byte, header []byte) []by
 }
 
 func writeFull(w io.Writer, p []byte) error {
+	_, err := writeFullCount(w, p)
+	return err
+}
+
+func writeFullCount(w io.Writer, p []byte) (int, error) {
+	total := 0
 	for len(p) > 0 {
 		n, err := w.Write(p)
 		if n < 0 || n > len(p) {
 			if err != nil {
-				return fmt.Errorf("invalid write count %d: %w", n, err)
+				return total, fmt.Errorf("invalid write count %d: %w", n, err)
 			}
-			return fmt.Errorf("invalid write count %d", n)
+			return total, fmt.Errorf("invalid write count %d", n)
 		}
+		total += n
 		p = p[n:]
 		if err != nil {
-			return err
+			return total, err
 		}
 		if n == 0 {
-			return io.ErrShortWrite
+			return total, io.ErrShortWrite
 		}
 	}
-	return nil
+	return total, nil
 }
