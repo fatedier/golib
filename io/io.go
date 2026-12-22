@@ -18,8 +18,6 @@ import (
 	"io"
 	"sync"
 
-	"github.com/golang/snappy"
-
 	"github.com/fatedier/golib/crypto"
 	"github.com/fatedier/golib/pool"
 )
@@ -75,29 +73,76 @@ func WithAEADEncryption(rwc io.ReadWriteCloser, opts crypto.AEADStreamOptions) (
 	}), nil
 }
 
+// WithCompression wraps a stream in unbuffered Snappy framing.
 func WithCompression(rwc io.ReadWriteCloser) io.ReadWriteCloser {
-	sr := snappy.NewReader(rwc)
-	sw := snappy.NewWriter(rwc)
-	return WrapReadWriteCloser(sr, sw, func() error {
-		_ = sw.Close()
-		return rwc.Close()
+	s := &compressionStream{codec: new(snappyCodec)}
+	s.codec.reset(rwc)
+	return WrapReadWriteCloser(s, s, func() error {
+		// There is nothing to flush. Unblock any active Write before
+		// taking its lock to close the writer.
+		err := rwc.Close()
+		s.writeMu.Lock()
+		_ = s.codec.writer.Close()
+		s.writeMu.Unlock()
+		return err
 	})
 }
 
-// WithCompressionFromPool will get snappy reader and writer from pool.
-// You can recycle the snappy reader and writer by calling the returned recycle function, but it is not necessary.
+type snappyCodec struct {
+	reader snappyReader
+	writer snappyWriter
+}
+
+func (c *snappyCodec) reset(rw io.ReadWriter) {
+	c.reader.Reset(rw)
+	c.writer.Reset(rw)
+}
+
+var snappyPool = sync.Pool{New: func() any { return new(snappyCodec) }}
+
+// WithCompressionFromPool borrows a Snappy reader and writer. Close only
+// closes the transport. The optional recycle function waits for active I/O,
+// so close a blocked stream first. After recycle, Read and Write return
+// io.ErrClosedPipe. Calling recycle more than once is safe.
 func WithCompressionFromPool(rwc io.ReadWriteCloser) (out io.ReadWriteCloser, recycle func()) {
-	sr := pool.GetSnappyReader(rwc)
-	sw := pool.GetSnappyWriter(rwc)
-	out = WrapReadWriteCloser(sr, sw, func() error {
-		err := rwc.Close()
-		return err
+	s := &compressionStream{codec: snappyPool.Get().(*snappyCodec)}
+	s.codec.reset(rwc)
+	return WrapReadWriteCloser(s, s, rwc.Close), sync.OnceFunc(func() {
+		s.readMu.Lock()
+		s.writeMu.Lock()
+		codec := s.codec
+		s.codec = nil
+		s.writeMu.Unlock()
+		s.readMu.Unlock()
+
+		codec.reset(nil)
+		snappyPool.Put(codec)
 	})
-	recycle = func() {
-		pool.PutSnappyReader(sr)
-		pool.PutSnappyWriter(sw)
+}
+
+// Only the codec is pooled. Keep the locks with the caller's handle so an
+// old handle can never access another connection's buffers after recycle.
+type compressionStream struct {
+	readMu, writeMu sync.Mutex
+	codec           *snappyCodec
+}
+
+func (s *compressionStream) Read(p []byte) (int, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.codec == nil {
+		return 0, io.ErrClosedPipe
 	}
-	return
+	return s.codec.reader.Read(p)
+}
+
+func (s *compressionStream) Write(p []byte) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.codec == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return s.codec.writer.Write(p)
 }
 
 type ReadWriteCloser struct {
