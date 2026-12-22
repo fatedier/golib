@@ -163,12 +163,21 @@ func (w *AEADStreamWriter) writeFrame(plaintext []byte) error {
 	return writeFull(w.w, out)
 }
 
+type readPhase uint8
+
+const (
+	readNonce readPhase = iota
+	readHeader
+	readBody
+)
+
 // AEADStreamReader decrypts the framed AEAD stream produced by AEADStreamWriter.
 //
 // It authenticates each frame and its order using the stream nonce, frame
 // header, and incrementing frame nonce. Truncation inside a frame is returned as
 // an error from the underlying reader, but EOF at a frame boundary is treated as
 // normal stream termination and does not authenticate end-of-stream.
+// Read timeouts are recoverable. Other errors are terminal.
 // AEADStreamReader is not safe for concurrent use by multiple goroutines.
 type AEADStreamReader struct {
 	r              io.Reader
@@ -182,7 +191,11 @@ type AEADStreamReader struct {
 	scratch     []byte
 	aadScratch  []byte
 	buf         []byte
-	headerRead  bool
+	phase       readPhase
+	offset      int // Bytes received in the current phase.
+	header      [aeadFrameHeaderSize]byte
+	bodyLen     int
+	pendingErr  error
 	err         error
 }
 
@@ -215,7 +228,9 @@ func (r *AEADStreamReader) Read(p []byte) (nRet int, errRet error) {
 			return 0, r.err
 		}
 		if err := r.readFrame(); err != nil {
-			r.err = err
+			if !isReadTimeout(err) {
+				r.err = err
+			}
 			return 0, err
 		}
 	}
@@ -225,39 +240,43 @@ func (r *AEADStreamReader) Read(p []byte) (nRet int, errRet error) {
 	return nRet, nil
 }
 
+func (r *AEADStreamReader) fill(dst []byte) error {
+	if err := readField(r.r, dst, &r.offset, &r.pendingErr); err != nil {
+		// A complete header commits us to a body, even before its first byte.
+		if err == io.EOF && r.phase == readBody {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	r.offset = 0
+	return nil
+}
+
 func (r *AEADStreamReader) readFrame() error {
-	if !r.headerRead {
-		if _, err := io.ReadFull(r.r, r.nonce); err != nil {
+	if r.phase == readNonce {
+		if err := r.fill(r.nonce); err != nil {
 			return err
 		}
 		r.streamNonce = append([]byte(nil), r.nonce...)
-		r.headerRead = true
+		r.phase = readHeader
 	}
 
-	var header [aeadFrameHeaderSize]byte
-	if _, err := io.ReadFull(r.r, header[:]); err != nil {
-		return err
-	}
-	if r.maxFrameCount > 0 && r.frameCount >= r.maxFrameCount {
-		return fmt.Errorf("aead stream frame count limit %d exceeded", r.maxFrameCount)
-	}
-
-	ciphertextLen := binary.BigEndian.Uint32(header[:])
-	minCiphertextLen := uint64(r.aead.Overhead())
-	maxCiphertextLen := uint64(r.maxPayloadSize) + uint64(r.aead.Overhead())
-	if uint64(ciphertextLen) < minCiphertextLen {
-		return fmt.Errorf("aead stream ciphertext length %d is smaller than overhead %d", ciphertextLen, minCiphertextLen)
-	}
-	if uint64(ciphertextLen) > maxCiphertextLen {
-		return fmt.Errorf("aead stream ciphertext length %d exceeds limit %d", ciphertextLen, maxCiphertextLen)
+	if r.phase == readHeader {
+		if err := r.fill(r.header[:]); err != nil {
+			return err
+		}
+		if err := r.parseHeader(); err != nil {
+			return err
+		}
+		r.phase = readBody
 	}
 
-	ciphertext := r.scratch[:ciphertextLen]
-	if _, err := io.ReadFull(r.r, ciphertext); err != nil {
+	ciphertext := r.scratch[:r.bodyLen]
+	if err := r.fill(ciphertext); err != nil {
 		return err
 	}
 
-	aad := buildAEADStreamFrameAAD(r.aadScratch, r.streamNonce, header[:])
+	aad := buildAEADStreamFrameAAD(r.aadScratch, r.streamNonce, r.header[:])
 	plaintext, err := r.aead.Open(ciphertext[:0], r.nonce, ciphertext, aad)
 	if err != nil {
 		return err
@@ -267,6 +286,26 @@ func (r *AEADStreamReader) readFrame() error {
 	}
 	r.frameCount++
 	r.buf = plaintext
+	r.phase = readHeader
+	return nil
+}
+
+func (r *AEADStreamReader) parseHeader() error {
+	if r.maxFrameCount > 0 && r.frameCount >= r.maxFrameCount {
+		return fmt.Errorf("aead stream frame count limit %d exceeded", r.maxFrameCount)
+	}
+
+	ciphertextLen := binary.BigEndian.Uint32(r.header[:])
+	minCiphertextLen := uint64(r.aead.Overhead())
+	maxCiphertextLen := uint64(r.maxPayloadSize) + uint64(r.aead.Overhead())
+	if uint64(ciphertextLen) < minCiphertextLen {
+		return fmt.Errorf("aead stream ciphertext length %d is smaller than overhead %d", ciphertextLen, minCiphertextLen)
+	}
+	if uint64(ciphertextLen) > maxCiphertextLen {
+		return fmt.Errorf("aead stream ciphertext length %d exceeds limit %d", ciphertextLen, maxCiphertextLen)
+	}
+
+	r.bodyLen = int(ciphertextLen)
 	return nil
 }
 

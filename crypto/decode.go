@@ -36,40 +36,51 @@ func NewReader(r io.Reader, key []byte) *Reader {
 
 // Reader is an io.Reader that can read encrypted bytes.
 // Now it only supports aes-128-cfb.
+// Read timeouts are recoverable. Other errors are terminal.
 type Reader struct {
-	r   io.Reader
-	dec *cipher.StreamReader
-	key []byte
-	iv  []byte
-	err error
+	r          io.Reader
+	dec        *cipher.StreamReader
+	key        []byte
+	iv         [aes.BlockSize]byte
+	ivOffset   int
+	pendingErr error
+	emptyReads emptyReadCount
+	err        error
 }
 
 // Read satisfies the io.Reader interface.
 func (r *Reader) Read(p []byte) (nRet int, errRet error) {
-	if r.err != nil {
+	if len(p) == 0 || r.err != nil {
 		return 0, r.err
 	}
 
 	if r.dec == nil {
-		iv := make([]byte, aes.BlockSize)
-		if _, errRet = io.ReadFull(r.r, iv); errRet != nil {
-			return
+		if err := readField(r.r, r.iv[:], &r.ivOffset, &r.pendingErr); err != nil {
+			if !isReadTimeout(err) {
+				r.err = err
+			}
+			return 0, err
 		}
-		r.iv = iv
 
 		block, err := aes.NewCipher(r.key)
 		if err != nil {
-			errRet = err
-			return
+			r.err = err
+			return 0, err
 		}
 		r.dec = &cipher.StreamReader{
-			S: cipher.NewCFBDecrypter(block, iv),
+			S: cipher.NewCFBDecrypter(block, r.iv[:]),
 			R: r.r,
 		}
 	}
 
+	if r.pendingErr != nil {
+		r.err = r.pendingErr
+		return 0, r.err
+	}
 	nRet, errRet = r.dec.Read(p)
-	if errRet != nil {
+	// Body reads pass through individually, so count empty reads across calls.
+	errRet = r.emptyReads.record(nRet, errRet)
+	if errRet != nil && !isReadTimeout(errRet) {
 		r.err = errRet
 	}
 	return
