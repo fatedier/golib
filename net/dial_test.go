@@ -13,12 +13,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -494,4 +496,571 @@ func newLocalhostTestCertificate(t *testing.T) (tls.Certificate, *x509.CertPool)
 	require.True(t, certPool.AppendCertsFromPEM(certPEM))
 
 	return cert, certPool
+}
+
+func startSilentTCPListener(t *testing.T) (string, func()) {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+		wg    sync.WaitGroup
+	)
+	wg.Go(func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	})
+
+	cleanup := func() {
+		_ = l.Close()
+		wg.Wait()
+		mu.Lock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+	}
+	return l.Addr().String(), cleanup
+}
+
+func TestDialContextTimeoutCoversAfterHook(t *testing.T) {
+	require := require.New(t)
+	addr, cleanup := startSilentTCPListener(t)
+	defer cleanup()
+
+	start := time.Now()
+	_, err := DialContext(
+		context.Background(),
+		addr,
+		WithTimeout(120*time.Millisecond),
+		WithAfterHook(AfterHook{
+			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+				buf := make([]byte, 1)
+				_, err := c.Read(buf)
+				return ctx, c, err
+			},
+		}),
+	)
+	elapsed := time.Since(start)
+	require.Error(err)
+	require.True(errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err), "unexpected error: %v", err)
+	require.Less(elapsed, 2*time.Second)
+}
+
+func TestDialContextTimeoutCoversProxyHooks(t *testing.T) {
+	proxyTypes := []string{"http", "https", "socks5", "ntlm"}
+	for _, proxyType := range proxyTypes {
+		t.Run(proxyType, func(t *testing.T) {
+			require := require.New(t)
+			proxyAddr, cleanup := startSilentTCPListener(t)
+			defer cleanup()
+
+			opts := []DialOption{
+				WithTimeout(120 * time.Millisecond),
+				WithProxy(proxyType, proxyAddr),
+			}
+			if proxyType == "https" {
+				opts = append(opts, WithProxyTLSConfig(&tls.Config{InsecureSkipVerify: true}))
+			}
+
+			start := time.Now()
+			_, err := DialContext(context.Background(), "10.0.0.1:7000", opts...)
+			elapsed := time.Since(start)
+			require.Error(err)
+			require.True(errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err), "unexpected error for %s: %v", proxyType, err)
+			require.Less(elapsed, 2*time.Second)
+		})
+	}
+}
+
+func TestDialContextTimeoutCoversTLSHandshake(t *testing.T) {
+	require := require.New(t)
+	addr, cleanup := startSilentTCPListener(t)
+	defer cleanup()
+
+	start := time.Now()
+	_, err := DialContext(
+		context.Background(),
+		addr,
+		WithTimeout(120*time.Millisecond),
+		WithTLSConfig(&tls.Config{InsecureSkipVerify: true}),
+	)
+	elapsed := time.Since(start)
+	require.Error(err)
+	require.True(errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err), "unexpected error: %v", err)
+	require.Less(elapsed, 2*time.Second)
+}
+
+func TestDialContextTLSHandshakeCompletedAndHookOrder(t *testing.T) {
+	t.Run("custom head byte before TLS", func(t *testing.T) {
+		require := require.New(t)
+		cert, certPool := newLocalhostTestCertificate(t)
+
+		rawListener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(err)
+		defer rawListener.Close()
+
+		const headByte byte = 0x17
+		errCh := make(chan error, 1)
+		go func() {
+			rawConn, err := rawListener.Accept()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer rawConn.Close()
+			_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			buf := make([]byte, 1)
+			if _, err := io.ReadFull(rawConn, buf); err != nil {
+				errCh <- err
+				return
+			}
+			if buf[0] != headByte {
+				errCh <- fmt.Errorf("unexpected head byte: 0x%x", buf[0])
+				return
+			}
+
+			tlsServer := tls.Server(rawConn, &tls.Config{Certificates: []tls.Certificate{cert}})
+			if err := tlsServer.Handshake(); err != nil {
+				errCh <- err
+				return
+			}
+			msg := make([]byte, 4)
+			if _, err := io.ReadFull(tlsServer, msg); err != nil {
+				errCh <- err
+				return
+			}
+			_, err = tlsServer.Write(msg)
+			errCh <- err
+		}()
+
+		conn, err := DialContext(
+			context.Background(),
+			rawListener.Addr().String(),
+			WithTimeout(5*time.Second),
+			WithAfterHook(AfterHook{
+				Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+					_, err := c.Write([]byte{headByte})
+					return ctx, c, err
+				},
+			}),
+			WithTLSConfig(&tls.Config{RootCAs: certPool, ServerName: "localhost"}),
+		)
+		require.NoError(err)
+		defer conn.Close()
+
+		tlsConn, ok := conn.(*tls.Conn)
+		require.True(ok)
+		require.True(tlsConn.ConnectionState().HandshakeComplete)
+
+		_, err = conn.Write([]byte("ping"))
+		require.NoError(err)
+		reply := make([]byte, 4)
+		_, err = io.ReadFull(conn, reply)
+		require.NoError(err)
+		require.Equal([]byte("ping"), reply)
+		require.NoError(<-errCh)
+	})
+
+	t.Run("TLS before higher-priority hook", func(t *testing.T) {
+		require := require.New(t)
+		cert, certPool := newLocalhostTestCertificate(t)
+
+		l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+		require.NoError(err)
+		defer l.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			conn, err := l.Accept()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			buf := make([]byte, 2)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				errCh <- err
+				return
+			}
+			_, err = conn.Write(buf)
+			errCh <- err
+		}()
+
+		var handshakeCompleteInNextHook bool
+		conn, err := DialContext(
+			context.Background(),
+			l.Addr().String(),
+			WithTimeout(5*time.Second),
+			WithTLSConfigAndPriority(100, &tls.Config{RootCAs: certPool, ServerName: "localhost"}),
+			WithAfterHook(AfterHook{
+				Priority: 110,
+				Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+					tlsConn, ok := c.(*tls.Conn)
+					if !ok {
+						return ctx, c, fmt.Errorf("expected *tls.Conn")
+					}
+					handshakeCompleteInNextHook = tlsConn.ConnectionState().HandshakeComplete
+					if _, err := c.Write([]byte("ok")); err != nil {
+						return ctx, c, err
+					}
+					buf := make([]byte, 2)
+					if _, err := io.ReadFull(c, buf); err != nil {
+						return ctx, c, err
+					}
+					return ctx, c, nil
+				},
+			}),
+		)
+		require.NoError(err)
+		defer conn.Close()
+		require.True(handshakeCompleteInNextHook)
+		require.NoError(<-errCh)
+	})
+}
+
+func TestDialContextCancelAbortsBlockedAfterHook(t *testing.T) {
+	require := require.New(t)
+	addr, cleanup := startSilentTCPListener(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	hookStarted := make(chan struct{})
+
+	go func() {
+		<-hookStarted
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err := DialContext(
+		ctx,
+		addr,
+		WithTimeout(0),
+		WithAfterHook(AfterHook{
+			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+				close(hookStarted)
+				buf := make([]byte, 1)
+				_, err := c.Read(buf)
+				return ctx, c, err
+			},
+		}),
+	)
+	elapsed := time.Since(start)
+	require.ErrorIs(err, context.Canceled)
+	require.Less(elapsed, 2*time.Second)
+}
+
+func TestDialContextClearsDeadlineAfterSuccess(t *testing.T) {
+	require := require.New(t)
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(err)
+	defer l.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		// Hook exchange
+		buf := make([]byte, 2)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			errCh <- err
+			return
+		}
+		if _, err := conn.Write([]byte("hi")); err != nil {
+			errCh <- err
+			return
+		}
+		// Post-dial exchange after dial timeout has elapsed
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			errCh <- err
+			return
+		}
+		_, err = conn.Write(buf)
+		errCh <- err
+	}()
+
+	const dialTimeout = 100 * time.Millisecond
+	conn, err := DialContext(
+		context.Background(),
+		l.Addr().String(),
+		WithTimeout(dialTimeout),
+		WithAfterHook(AfterHook{
+			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+				if _, err := c.Write([]byte("go")); err != nil {
+					return ctx, c, err
+				}
+				buf := make([]byte, 2)
+				if _, err := io.ReadFull(c, buf); err != nil {
+					return ctx, c, err
+				}
+				return ctx, c, nil
+			},
+		}),
+	)
+	require.NoError(err)
+	defer conn.Close()
+
+	// Wait past the dial timeout to verify deadline was cleared and conn was not closed.
+	time.Sleep(dialTimeout + 60*time.Millisecond)
+
+	_, err = conn.Write([]byte("ok"))
+	require.NoError(err)
+	reply := make([]byte, 2)
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(err)
+	require.Equal([]byte("ok"), reply)
+	require.NoError(<-errCh)
+}
+
+func TestDialContextNonPositiveTimeoutRespectsCallerContext(t *testing.T) {
+	require := require.New(t)
+	addr, cleanup := startSilentTCPListener(t)
+	defer cleanup()
+
+	// WithTimeout(0) with a caller deadline still enforces the caller's deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := DialContext(
+		ctx,
+		addr,
+		WithTimeout(0),
+		WithAfterHook(AfterHook{
+			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+				buf := make([]byte, 1)
+				_, err := c.Read(buf)
+				return ctx, c, err
+			},
+		}),
+	)
+	require.Error(err)
+	require.True(errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err), "unexpected error: %v", err)
+
+	// WithTimeout(0) with context.Background() succeeds without adding a deadline.
+	conn, err := DialContext(
+		context.Background(),
+		addr,
+		WithTimeout(0),
+		WithAfterHook(AfterHook{
+			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+				_, hasDeadline := ctx.Deadline()
+				require.False(hasDeadline)
+				return ctx, c, nil
+			},
+		}),
+	)
+	require.NoError(err)
+	conn.Close()
+}
+
+func TestDialContextKCPContextCancelAndDial(t *testing.T) {
+	require := require.New(t)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := DialContext(canceledCtx, "127.0.0.1:1", WithProtocol("kcp"))
+	require.ErrorIs(err, context.Canceled)
+
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	require.NoError(err)
+	defer udpConn.Close()
+
+	conn, err := DialContext(context.Background(), udpConn.LocalAddr().String(), WithProtocol("kcp"), WithTimeout(2*time.Second))
+	require.NoError(err)
+	require.NotNil(conn)
+	require.NoError(conn.Close())
+
+	// Dual-stack hostname (localhost) preserves net.ResolveUDPAddr IPv4 preference.
+	port := udpConn.LocalAddr().(*net.UDPAddr).Port
+	resolved, err := resolveKCPAddr(context.Background(), fmt.Sprintf("localhost:%d", port))
+	require.NoError(err)
+	resolvedHost, _, err := net.SplitHostPort(resolved)
+	require.NoError(err)
+	require.NotNil(net.ParseIP(resolvedHost).To4(), "expected IPv4 address for localhost, got %q", resolved)
+
+	// Explicit IPv6 literal preserves IPv6.
+	resolvedV6, err := resolveKCPAddr(context.Background(), fmt.Sprintf("[::1]:%d", port))
+	require.NoError(err)
+	require.Equal(fmt.Sprintf("[::1]:%d", port), resolvedV6)
+}
+
+func TestProxyAfterHookWriteErrors(t *testing.T) {
+	require := require.New(t)
+
+	clientConn, serverConn := net.Pipe()
+	require.NoError(clientConn.Close())
+	require.NoError(serverConn.Close())
+
+	ctx := context.WithValue(context.Background(), dialCtxKey, make(DialMetas))
+
+	_, err := httpProxyAfterHook(ctx, clientConn, "10.0.0.1:7000")
+	require.Error(err)
+
+	_, err = ntlmHTTPProxyAfterHook(ctx, clientConn, "10.0.0.1:7000")
+	require.Error(err)
+}
+
+func TestDialContextAfterHookNilCtxOnError(t *testing.T) {
+	require := require.New(t)
+	addr, cleanup := startSilentTCPListener(t)
+	defer cleanup()
+
+	hookErr := errors.New("hook failed")
+	_, err := DialContext(
+		context.Background(),
+		addr,
+		WithTimeout(time.Second),
+		WithAfterHook(AfterHook{
+			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+				return nil, nil, hookErr
+			},
+		}),
+	)
+	require.ErrorIs(err, hookErr)
+}
+
+func TestDialContextTLSCleanupDoesNotStallOnBackpressure(t *testing.T) {
+	t.Run("later hook error returns promptly and preserves error", func(t *testing.T) {
+		require := require.New(t)
+		cert, certPool := newLocalhostTestCertificate(t)
+
+		clientPipe, serverPipe := net.Pipe()
+		defer serverPipe.Close()
+
+		handshakeDone := make(chan error, 1)
+		go func() {
+			tlsServer := tls.Server(serverPipe, &tls.Config{Certificates: []tls.Certificate{cert}})
+			// Complete TLS handshake then stop reading so any close_notify write would backpressure.
+			handshakeDone <- tlsServer.Handshake()
+		}()
+
+		laterErr := errors.New("later hook failed")
+		start := time.Now()
+		_, err := DialContext(
+			context.Background(),
+			"localhost:443",
+			newFuncDialOption(func(do *dialOptions) {
+				do.dialer = func(context.Context, string) (net.Conn, error) {
+					return clientPipe, nil
+				}
+			}),
+			WithTimeout(120*time.Millisecond),
+			WithTLSConfigAndPriority(100, &tls.Config{RootCAs: certPool, ServerName: "localhost"}),
+			WithAfterHook(AfterHook{
+				Priority: 110,
+				Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+					return ctx, c, laterErr
+				},
+			}),
+		)
+		elapsed := time.Since(start)
+		require.NoError(<-handshakeDone)
+		require.ErrorIs(err, laterErr)
+		require.Less(elapsed, time.Second)
+	})
+
+	t.Run("later hook timeout returns within dial budget", func(t *testing.T) {
+		require := require.New(t)
+		cert, certPool := newLocalhostTestCertificate(t)
+
+		clientPipe, serverPipe := net.Pipe()
+		defer serverPipe.Close()
+
+		handshakeDone := make(chan error, 1)
+		go func() {
+			tlsServer := tls.Server(serverPipe, &tls.Config{Certificates: []tls.Certificate{cert}})
+			handshakeDone <- tlsServer.Handshake()
+		}()
+
+		start := time.Now()
+		_, err := DialContext(
+			context.Background(),
+			"localhost:443",
+			newFuncDialOption(func(do *dialOptions) {
+				do.dialer = func(context.Context, string) (net.Conn, error) {
+					return clientPipe, nil
+				}
+			}),
+			WithTimeout(120*time.Millisecond),
+			WithTLSConfigAndPriority(100, &tls.Config{RootCAs: certPool, ServerName: "localhost"}),
+			WithAfterHook(AfterHook{
+				Priority: 110,
+				Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
+					buf := make([]byte, 1)
+					_, readErr := c.Read(buf)
+					return ctx, c, readErr
+				},
+			}),
+		)
+		elapsed := time.Since(start)
+		require.NoError(<-handshakeDone)
+		require.Error(err)
+		require.True(errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err), "unexpected error: %v", err)
+		require.Less(elapsed, time.Second)
+	})
+
+	t.Run("https proxy CONNECT failure returns promptly on backpressure", func(t *testing.T) {
+		require := require.New(t)
+		cert, certPool := newLocalhostTestCertificate(t)
+
+		clientPipe, serverPipe := net.Pipe()
+		defer serverPipe.Close()
+
+		serverErrCh := make(chan error, 1)
+		go func() {
+			tlsServer := tls.Server(serverPipe, &tls.Config{Certificates: []tls.Certificate{cert}})
+			if err := tlsServer.Handshake(); err != nil {
+				serverErrCh <- err
+				return
+			}
+			req, err := http.ReadRequest(bufio.NewReader(tlsServer))
+			if err != nil {
+				serverErrCh <- err
+				return
+			}
+			req.Body.Close()
+			_, err = fmt.Fprintf(tlsServer, "HTTP/1.1 403 Forbidden\r\n\r\n")
+			// Stop reading after sending 403 so close_notify would backpressure.
+			serverErrCh <- err
+		}()
+
+		ctx := context.WithValue(context.Background(), dialCtxKey, DialMetas{
+			proxyTLSConfigKey: &tls.Config{RootCAs: certPool, ServerName: "localhost"},
+		})
+		start := time.Now()
+		_, err := httpsProxyAfterHook(ctx, clientPipe, "10.0.0.1:7000", "localhost:443")
+		elapsed := time.Since(start)
+		require.NoError(<-serverErrCh)
+		require.Error(err)
+		require.Contains(err.Error(), "StatusCode [403]")
+		require.Less(elapsed, time.Second)
+	})
+}
+
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }

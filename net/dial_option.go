@@ -200,7 +200,8 @@ func WithTLSConfigAndPriority(priority uint64, tlsConfig *tls.Config) DialOption
 		do.afterHooks = append(do.afterHooks, AfterHook{
 			Priority: priority,
 			Hook: func(ctx context.Context, c net.Conn, addr string) (context.Context, net.Conn, error) {
-				return ctx, tlsAfterHook(c, tlsConfig), nil
+				conn, err := tlsAfterHook(ctx, c, tlsConfig)
+				return ctx, conn, err
 			},
 		})
 	})
@@ -269,11 +270,10 @@ func socks5ProxyAfterHook(ctx context.Context, conn net.Conn, addr string) (net.
 		return nil, err
 	}
 
-	c, err := dialer.Dial("tcp", addr)
-	if err != nil {
-		return nil, err
+	if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
+		return ctxDialer.DialContext(ctx, "tcp", addr)
 	}
-	return c, nil
+	return dialer.Dial("tcp", addr)
 }
 
 func httpProxyAfterHook(ctx context.Context, conn net.Conn, addr string) (net.Conn, error) {
@@ -288,7 +288,9 @@ func httpProxyAfterHook(ctx context.Context, conn net.Conn, addr string) (net.Co
 		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(proxyAuth.Username+":"+proxyAuth.Passwd)))
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
-	_ = req.Write(conn)
+	if err := req.Write(conn); err != nil {
+		return nil, err
+	}
 
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
 	if err != nil {
@@ -319,11 +321,12 @@ func httpsProxyAfterHook(ctx context.Context, conn net.Conn, addr string, proxyA
 	}
 	tlsConn := tls.Client(conn, proxyTLSConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		abortConns(tlsConn)
 		return nil, fmt.Errorf("TLS handshake with HTTPS proxy: %w", err)
 	}
 	c, err := httpProxyAfterHook(ctx, tlsConn, addr)
 	if err != nil {
-		tlsConn.Close()
+		abortConns(tlsConn)
 		return nil, err
 	}
 	return c, nil
@@ -345,7 +348,9 @@ func ntlmHTTPProxyAfterHook(ctx context.Context, conn net.Conn, addr string) (ne
 		req.Header.Add("Proxy-Authorization", "Negotiate "+base64.StdEncoding.EncodeToString(negotiateMessage))
 	}
 
-	_ = req.Write(conn)
+	if err := req.Write(conn); err != nil {
+		return nil, err
+	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
 	if err != nil {
 		return nil, err
@@ -370,7 +375,9 @@ func ntlmHTTPProxyAfterHook(ctx context.Context, conn net.Conn, addr string) (ne
 			}
 
 			req.Header.Add("Proxy-Authorization", "Negotiate "+base64.StdEncoding.EncodeToString(authenticateMessage))
-			_ = req.Write(conn)
+			if err := req.Write(conn); err != nil {
+				return nil, err
+			}
 			resp, err = http.ReadResponse(bufio.NewReader(conn), req)
 			if err != nil {
 				return nil, err
@@ -385,9 +392,14 @@ func ntlmHTTPProxyAfterHook(ctx context.Context, conn net.Conn, addr string) (ne
 	return conn, nil
 }
 
-func tlsAfterHook(conn net.Conn, tlsConfig *tls.Config) net.Conn {
+func tlsAfterHook(ctx context.Context, conn net.Conn, tlsConfig *tls.Config) (net.Conn, error) {
 	if tlsConfig == nil {
-		return conn
+		return conn, nil
 	}
-	return tls.Client(conn, tlsConfig)
+	tlsConn := tls.Client(conn, tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		abortConns(tlsConn)
+		return nil, err
+	}
+	return tlsConn, nil
 }
