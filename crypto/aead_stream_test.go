@@ -16,8 +16,10 @@ package crypto
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -46,6 +48,52 @@ func TestAEADStreamRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, text, out)
 		})
+	}
+}
+
+func TestAEADStreamLargeFrames(t *testing.T) {
+	for _, algorithm := range aeadTestAlgorithms {
+		for _, tc := range []struct {
+			name    string
+			size    int
+			maxSize int
+		}{
+			{"default", DefaultAEADMaxPayloadSize, 0},
+			{"oversized", 128 << 10, 128 << 10},
+		} {
+			t.Run(string(algorithm)+"/"+tc.name, func(t *testing.T) {
+				opts := testAEADOptions(algorithm, tc.maxSize)
+				payload := bytes.Repeat([]byte("x"), tc.size)
+				var wire bytes.Buffer
+				w, err := NewAEADStreamWriter(&wire, opts)
+				require.NoError(t, err)
+				n, err := w.Write(payload)
+				require.NoError(t, err)
+				require.Equal(t, tc.size, n)
+
+				// Verify one complete frame against the wire format independently of Read.
+				nonceSize := w.aead.NonceSize()
+				bodyLen := tc.size + w.aead.Overhead()
+				prefix := nonceSize + aeadFrameHeaderSize
+				data := wire.Bytes()
+				require.Len(t, data, prefix+bodyLen)
+				require.Equal(t, uint32(bodyLen), binary.BigEndian.Uint32(data[nonceSize:]))
+				plain, err := w.aead.Open(nil, data[:nonceSize], data[prefix:], data[:prefix])
+				require.NoError(t, err)
+				require.Equal(t, payload, plain)
+
+				r, err := NewAEADStreamReader(&wire, opts)
+				require.NoError(t, err)
+				require.Nil(t, r.scratch)
+				out := make([]byte, tc.size)
+				n, err = r.Read(out)
+				require.NoError(t, err)
+				require.Equal(t, tc.size, n)
+				require.Equal(t, payload, out)
+				require.Nil(t, r.scratch)
+				require.Nil(t, r.buf)
+			})
+		}
 	}
 }
 
@@ -137,6 +185,110 @@ func TestAEADStreamSmallReadBuffer(t *testing.T) {
 			require.Equal(t, payload, out.Bytes())
 		})
 	}
+}
+
+func TestAEADStreamReaderScratchLifetime(t *testing.T) {
+	for _, s := range testAEADStreams(t) {
+		t.Run(string(s.algorithm), func(t *testing.T) {
+			body := s.prefix + aeadFrameHeaderSize
+			src := &splitSource{wire: s.wire, at: body + 3, fault: os.ErrDeadlineExceeded, withData: true}
+			r := s.reader(t, src).(*AEADStreamReader)
+			require.Nil(t, r.scratch)
+
+			out := make([]byte, len(firstPayload))
+			n, err := r.Read(out)
+			require.Zero(t, n)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Equal(t, readBody, r.phase)
+			require.Equal(t, 3, r.offset)
+			scratch := r.scratch
+			require.Len(t, scratch, s.firstEnd-body)
+			require.Equal(t, s.wire[body:body+3], scratch[:3])
+
+			n, err = r.Read(out[:len(out)-1])
+			require.NoError(t, err)
+			require.Equal(t, len(out)-1, n)
+			require.Len(t, r.buf, 1)
+			require.Same(t, &scratch[0], &r.scratch[0])
+			n, err = r.Read(out[n:])
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			require.Equal(t, firstPayload, string(out))
+			requireReleasedScratch(t, r, scratch)
+
+			// Inspect the empty frame before Read can advance to the next header.
+			require.NoError(t, r.readFrame())
+			require.Equal(t, uint64(2), r.frameCount)
+			require.Nil(t, r.scratch)
+			require.Nil(t, r.buf)
+			rest, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, lastPayload, string(rest))
+			require.ErrorIs(t, r.err, io.EOF)
+			require.Nil(t, r.scratch)
+			require.Nil(t, r.buf)
+		})
+	}
+}
+
+func TestAEADStreamReaderScratchOnError(t *testing.T) {
+	for _, algorithm := range aeadTestAlgorithms {
+		opts := testAEADOptions(algorithm, 0)
+		payload := []byte("secret")
+		wire := encryptedAEADPayload(t, algorithm, payload)
+		wrongKey := testAEADOptions(algorithm, 0)
+		wrongKey.Key[0] ^= 1
+		tampered := bytes.Clone(wire)
+		tampered[len(tampered)-1] ^= 1
+
+		// The writer refuses to send a frame whose nonce would wrap.
+		aead, _, err := newAEAD(opts)
+		require.NoError(t, err)
+		nonce := bytes.Repeat([]byte{0xff}, aead.NonceSize())
+		exhausted := binary.BigEndian.AppendUint32(bytes.Clone(nonce), uint32(len(payload)+aead.Overhead()))
+		exhausted = append(exhausted, aead.Seal(nil, nonce, payload, exhausted)...)
+
+		for _, tc := range []struct {
+			name  string
+			wire  []byte
+			opts  AEADStreamOptions
+			fault error
+			want  string
+		}{
+			{"truncated", wire, opts, io.EOF, io.ErrUnexpectedEOF.Error()},
+			{"read error", wire, opts, io.ErrClosedPipe, io.ErrClosedPipe.Error()},
+			{"wrong key", wire, wrongKey, nil, "authentication"},
+			{"tampered body", tampered, opts, nil, "authentication"},
+			{"nonce exhaustion", exhausted, opts, nil, "frame counter exhausted"},
+		} {
+			t.Run(string(algorithm)+"/"+tc.name, func(t *testing.T) {
+				// Pause before the last byte to capture the in-progress buffer.
+				src := &splitSource{wire: tc.wire, at: len(tc.wire) - 1, fault: os.ErrDeadlineExceeded, withData: true}
+				r, err := NewAEADStreamReader(src, tc.opts)
+				require.NoError(t, err)
+				out := make([]byte, len(payload))
+				_, err = r.Read(out)
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				scratch := r.scratch
+				require.Len(t, scratch, len(payload)+aead.Overhead())
+
+				src.fault = tc.fault
+				n, err := r.Read(out)
+				require.Zero(t, n)
+				require.ErrorContains(t, err, tc.want)
+				requireReleasedScratch(t, r, scratch)
+				checkSticky(t, r, err)
+			})
+		}
+	}
+}
+
+func requireReleasedScratch(t *testing.T, r *AEADStreamReader, scratch []byte) {
+	t.Helper()
+	require.Nil(t, r.scratch)
+	require.Nil(t, r.buf)
+	// Inspect the original bytes before any other operation can borrow the buffer.
+	require.Equal(t, make([]byte, len(scratch)), scratch)
 }
 
 func TestAEADStreamMidFrameTruncationFails(t *testing.T) {
