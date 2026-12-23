@@ -22,8 +22,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"github.com/fatedier/golib/pool"
 )
 
 const (
@@ -36,8 +39,33 @@ const (
 
 const (
 	aeadFrameHeaderSize     = 4
+	aeadFullFrameBufSize    = DefaultAEADMaxPayloadSize + 64
 	aeadMaxAESGCMFrameCount = uint64(1) << 32
 )
+
+// A full default payload plus framing exceeds the shared pool's 64 KiB limit.
+var aeadFullFramePool = sync.Pool{
+	New: func() any { return new([aeadFullFrameBufSize]byte) },
+}
+
+func getAEADBuf(size int) []byte {
+	switch {
+	case size <= 64<<10:
+		return pool.GetBuf(size)
+	case size <= aeadFullFrameBufSize:
+		return aeadFullFramePool.Get().(*[aeadFullFrameBufSize]byte)[:size]
+	default:
+		return make([]byte, size)
+	}
+}
+
+func putAEADBuf(buf []byte) {
+	if cap(buf) == aeadFullFrameBufSize {
+		aeadFullFramePool.Put((*[aeadFullFrameBufSize]byte)(buf[:aeadFullFrameBufSize]))
+		return
+	}
+	pool.PutBuf(buf)
+}
 
 type AEADAlgorithm string
 
@@ -86,7 +114,6 @@ type AEADStreamWriter struct {
 	// nonce is the mutable frame nonce.
 	streamNonce []byte
 	nonce       []byte
-	scratch     []byte
 	aadScratch  []byte
 	headerSent  bool
 	err         error
@@ -113,7 +140,6 @@ func NewAEADStreamWriter(w io.Writer, opts AEADStreamOptions) (*AEADStreamWriter
 		maxFrameCount:  maxAEADStreamFrameCount(opts.Algorithm),
 		streamNonce:    append([]byte(nil), nonce...),
 		nonce:          nonce,
-		scratch:        make([]byte, 0, aeadFrameHeaderSize+maxPayloadSize+aead.Overhead()),
 		aadScratch:     make([]byte, 0, aead.NonceSize()+aeadFrameHeaderSize),
 	}, nil
 }
@@ -150,12 +176,14 @@ func (w *AEADStreamWriter) writeFrame(plaintext []byte) error {
 		w.headerSent = true
 	}
 
-	var header [aeadFrameHeaderSize]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(plaintext)+w.aead.Overhead()))
-	out := w.scratch[:0]
-	out = append(out, header[:]...)
-	aad := buildAEADStreamFrameAAD(w.aadScratch, w.streamNonce, header[:])
-	out = w.aead.Seal(out, w.nonce, plaintext, aad)
+	bodyLen := len(plaintext) + w.aead.Overhead()
+	buf := getAEADBuf(aeadFrameHeaderSize + bodyLen)
+	defer putAEADBuf(buf)
+
+	header := buf[:aeadFrameHeaderSize]
+	binary.BigEndian.PutUint32(header, uint32(bodyLen))
+	aad := buildAEADStreamFrameAAD(w.aadScratch, w.streamNonce, header)
+	out := w.aead.Seal(header, w.nonce, plaintext, aad)
 	if !incrementNonce(w.nonce) {
 		return fmt.Errorf("aead stream frame counter exhausted")
 	}
@@ -213,7 +241,6 @@ func NewAEADStreamReader(r io.Reader, opts AEADStreamOptions) (*AEADStreamReader
 		maxPayloadSize: maxPayloadSize,
 		maxFrameCount:  maxAEADStreamFrameCount(opts.Algorithm),
 		nonce:          make([]byte, aead.NonceSize()),
-		scratch:        make([]byte, maxPayloadSize+aead.Overhead()),
 		aadScratch:     make([]byte, 0, aead.NonceSize()+aeadFrameHeaderSize),
 	}, nil
 }
@@ -230,6 +257,7 @@ func (r *AEADStreamReader) Read(p []byte) (nRet int, errRet error) {
 		if err := r.readFrame(); err != nil {
 			if !isReadTimeout(err) {
 				r.err = err
+				r.releaseScratch()
 			}
 			return 0, err
 		}
@@ -237,7 +265,19 @@ func (r *AEADStreamReader) Read(p []byte) (nRet int, errRet error) {
 
 	nRet = copy(p, r.buf)
 	r.buf = r.buf[nRet:]
+	if len(r.buf) == 0 {
+		r.releaseScratch()
+	}
 	return nRet, nil
+}
+
+func (r *AEADStreamReader) releaseScratch() {
+	if r.scratch != nil {
+		clear(r.scratch)
+		putAEADBuf(r.scratch)
+		r.scratch = nil
+	}
+	r.buf = nil
 }
 
 func (r *AEADStreamReader) fill(dst []byte) error {
@@ -268,10 +308,11 @@ func (r *AEADStreamReader) readFrame() error {
 		if err := r.parseHeader(); err != nil {
 			return err
 		}
+		r.scratch = getAEADBuf(r.bodyLen)
 		r.phase = readBody
 	}
 
-	ciphertext := r.scratch[:r.bodyLen]
+	ciphertext := r.scratch
 	if err := r.fill(ciphertext); err != nil {
 		return err
 	}
@@ -287,6 +328,9 @@ func (r *AEADStreamReader) readFrame() error {
 	r.frameCount++
 	r.buf = plaintext
 	r.phase = readHeader
+	if len(r.buf) == 0 {
+		r.releaseScratch()
+	}
 	return nil
 }
 
