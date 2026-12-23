@@ -257,9 +257,33 @@ func TestReaderIVAndBodyErrors(t *testing.T) {
 		}
 	}
 
-	r := NewReader(bytes.NewReader(wire), testAEADKey())
-	r.key = nil
+	// Block construction errors are recorded before the first read.
+	src := bytes.NewReader(wire)
+	r := &Reader{r: src, err: aes.KeySizeError(0)}
 	checkSticky(t, r, aes.KeySizeError(0))
+	require.Equal(t, len(wire), src.Len())
+}
+
+func TestNewReaderWithBlockTimeout(t *testing.T) {
+	wire, err := Encode([]byte(testPlain), testAEADKey())
+	require.NoError(t, err)
+	block, err := NewBlock(testAEADKey())
+	require.NoError(t, err)
+	for at := 0; at <= len(wire); at++ {
+		for _, withData := range []bool{false, true} {
+			src := &splitSource{wire: wire, at: at, fault: os.ErrDeadlineExceeded, withData: withData}
+			r, err := NewReaderWithBlock(src, block)
+			require.NoError(t, err)
+			got, err := readUntilError(t, r)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Equalf(t, testPlain[:max(0, at-aes.BlockSize)], got, "offset %d, with data %t", at, withData)
+			require.Zero(t, src.after)
+			rest, err := readUntilError(t, r)
+			require.ErrorIs(t, err, io.EOF)
+			require.Equalf(t, testPlain, got+rest, "offset %d, with data %t", at, withData)
+			checkSticky(t, r, io.EOF)
+		}
+	}
 }
 
 func TestAEADStreamReaderPhaseTimeout(t *testing.T) {
@@ -594,13 +618,16 @@ func TestStreamWriterTimeoutIsSticky(t *testing.T) {
 				dst := &timeoutWriter{failAt: failAt}
 				var w io.Writer
 				var err error
+				p := []byte(testPlain)
 				if s.algorithm == testCFB {
 					w, err = NewWriter(dst, testAEADKey())
+					// The IV shares the first write with the first chunk.
+					p = make([]byte, maxWriteChunkSize+1)
 				} else {
 					w, err = NewAEADStreamWriter(dst, testAEADOptions(s.algorithm, 0))
 				}
 				require.NoError(t, err)
-				_, err = w.Write([]byte(testPlain))
+				_, err = w.Write(p)
 				require.Equal(t, os.ErrDeadlineExceeded, err)
 				n, err := w.Write([]byte("retry"))
 				require.Zero(t, n)

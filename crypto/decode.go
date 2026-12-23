@@ -17,30 +17,30 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/sha1"
 	"fmt"
 	"io"
-
-	"golang.org/x/crypto/pbkdf2"
 )
 
-// NewReader returns a new Reader that decrypts bytes from r
+// NewReader returns a new Reader that decrypts bytes from r.
 func NewReader(r io.Reader, key []byte) *Reader {
-	key = pbkdf2.Key(key, []byte(DefaultSalt), 64, aes.BlockSize, sha1.New)
-
-	return &Reader{
-		r:   r,
-		key: key,
-	}
+	block, err := NewBlock(key)
+	return &Reader{r: r, block: block, err: err}
 }
 
-// Reader is an io.Reader that can read encrypted bytes.
-// Now it only supports aes-128-cfb.
+// NewReaderWithBlock decrypts bytes from r using a block from NewBlock.
+func NewReaderWithBlock(r io.Reader, block cipher.Block) (*Reader, error) {
+	if err := validateBlock(block); err != nil {
+		return nil, err
+	}
+	return &Reader{r: r, block: block}, nil
+}
+
+// Reader decrypts bytes with AES-CFB. It is not safe for concurrent use.
 // Read timeouts are recoverable. Other errors are terminal.
 type Reader struct {
 	r          io.Reader
-	dec        *cipher.StreamReader
-	key        []byte
+	dec        cipher.Stream
+	block      cipher.Block
 	iv         [aes.BlockSize]byte
 	ivOffset   int
 	pendingErr error
@@ -62,22 +62,17 @@ func (r *Reader) Read(p []byte) (nRet int, errRet error) {
 			return 0, err
 		}
 
-		block, err := aes.NewCipher(r.key)
-		if err != nil {
-			r.err = err
-			return 0, err
-		}
-		r.dec = &cipher.StreamReader{
-			S: cipher.NewCFBDecrypter(block, r.iv[:]),
-			R: r.r,
-		}
+		r.dec = cipher.NewCFBDecrypter(r.block, r.iv[:])
 	}
 
 	if r.pendingErr != nil {
 		r.err = r.pendingErr
 		return 0, r.err
 	}
-	nRet, errRet = r.dec.Read(p)
+	nRet, errRet = r.r.Read(p)
+	if nRet > 0 {
+		r.dec.XORKeyStream(p[:nRet], p[:nRet])
+	}
 	// Body reads pass through individually, so count empty reads across calls.
 	errRet = r.emptyReads.record(nRet, errRet)
 	if errRet != nil && !isReadTimeout(errRet) {
@@ -86,11 +81,9 @@ func (r *Reader) Read(p []byte) (nRet int, errRet error) {
 	return
 }
 
-// decode bytes by aes cfb
+// Decode decrypts the IV-prefixed AES-CFB ciphertext in s in place.
 func Decode(s, key []byte) ([]byte, error) {
-	key = pbkdf2.Key(key, []byte(DefaultSalt), 64, aes.BlockSize, sha1.New)
-
-	block, err := aes.NewCipher(key)
+	block, err := NewBlock(key)
 	if err != nil {
 		return nil, err
 	}

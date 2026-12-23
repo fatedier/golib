@@ -15,6 +15,7 @@
 package io
 
 import (
+	"crypto/cipher"
 	"errors"
 	"io"
 	"sync"
@@ -82,12 +83,27 @@ func copyWithBuf(dst io.Writer, src io.Reader, buf []byte) (int64, error) {
 	}
 }
 
+// WithEncryption wraps rwc in an AES-CFB stream, deriving one block for both directions.
 func WithEncryption(rwc io.ReadWriteCloser, key []byte) (io.ReadWriteCloser, error) {
-	w, err := crypto.NewWriter(rwc, key)
+	block, err := crypto.NewBlock(key)
 	if err != nil {
 		return nil, err
 	}
-	return WrapReadWriteCloser(crypto.NewReader(rwc, key), w, func() error {
+	return WithEncryptionBlock(rwc, block)
+}
+
+// WithEncryptionBlock wraps rwc using a block shared by both directions.
+// The block must support concurrent use, as blocks from crypto.NewBlock do.
+func WithEncryptionBlock(rwc io.ReadWriteCloser, block cipher.Block) (io.ReadWriteCloser, error) {
+	w, err := crypto.NewWriterWithBlock(rwc, block)
+	if err != nil {
+		return nil, err
+	}
+	r, err := crypto.NewReaderWithBlock(rwc, block)
+	if err != nil {
+		return nil, err
+	}
+	return WrapReadWriteCloser(r, w, func() error {
 		return rwc.Close()
 	}), nil
 }
